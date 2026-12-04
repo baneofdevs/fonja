@@ -12,23 +12,11 @@ public interface PayoutRequestRepository extends JpaRepository<PayoutRequest, Lo
     /** A creator's own withdrawal history, newest first. */
     Page<PayoutRequest> findByCreatorIdOrderByRequestedAtDesc(Long creatorId, Pageable pageable);
 
-    /**
-     * The admin queue: everything that has not reached a terminal state, oldest first so the
-     * longest-waiting creator is dealt with before the newest one.
-     */
+    /** Oldest open payouts for admin review. */
     Page<PayoutRequest> findByStatusInOrderByRequestedAtAsc(
             List<PayoutStatus> statuses, Pageable pageable);
 
-    /**
-     * The dispatch job's batch: payouts that have never been sent anywhere.
-     *
-     * <p>The {@code dispatchAttemptedAt is null} half is the important one. A payout whose
-     * instruction timed out stays REQUESTED but is excluded here forever, because nothing on this
-     * side can tell whether CyberPay accepted it and re-sending would pay the creator twice.
-     *
-     * <p>Bounded and oldest-first: a backlog drains in the order it formed, and one run can never
-     * take on more work than it can finish.
-     */
+    /** Oldest unattempted payouts; timed-out dispatches stay excluded to avoid duplicates. */
     List<PayoutRequest> findTop50ByStatusAndDispatchAttemptedAtIsNullOrderByRequestedAtAsc(
             PayoutStatus status);
 
@@ -38,4 +26,6 @@ public interface PayoutRequestRepository extends JpaRepository<PayoutRequest, Lo
     long countByStatus(PayoutStatus status);
 
     long countByStatusIn(List<PayoutStatus> statuses);
+
+    boolean existsByCreatorIdAndStatusIn(Long creatorId, List<PayoutStatus> statuses);
 }

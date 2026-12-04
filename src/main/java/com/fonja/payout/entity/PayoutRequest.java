@@ -7,20 +7,7 @@ import java.time.Instant;
 import lombok.Getter;
 import org.hibernate.annotations.CreationTimestamp;
 
-/**
- * A creator's request to take money out, and the record of what happened to it.
- *
- * <p>The status is the whole point of this entity. {@code REQUESTED} means the ledger has already
- * reserved the money but nothing has been sent; {@code PROCESSING} means an instruction is with
- * CyberPay and its outcome is unknown; {@code PAID} and {@code FAILED} are the two terminal states,
- * and only {@code FAILED} returns the reserve to the creator's balance. Every transition below is
- * guarded, because a payout that moves backwards — {@code PAID} to {@code FAILED}, say — would
- * reverse a debit for money that actually left.
- *
- * <p>The bank account is captured on the request rather than read from the creator at settlement
- * time. A creator who relinks their account halfway through a withdrawal must not have an in-flight
- * payout silently redirected, and the record has to show where the money actually went.
- */
+/** Tracks a reserved withdrawal through dispatch and settlement. */
 @Entity
 @Table(name = "payout_requests")
 @Getter
@@ -51,11 +38,7 @@ public class PayoutRequest {
     @Column(nullable = false)
     private PayoutStatus status;
 
-    /**
-     * Our reference, sent to CyberPay as {@code MerchantRef} and echoed back on their webhook. The
-     * same role {@code merchant_reference} plays on a donation: it is what still identifies this
-     * payout if the transaction storing CyberPay's own reference never commits.
-     */
+    /** Stable reference for reconciling gateway results after an incomplete local commit. */
     @Column(name = "merchant_reference", nullable = false, unique = true, updatable = false)
     private String merchantReference;
 
@@ -70,15 +53,7 @@ public class PayoutRequest {
     @Column(name = "requested_at", nullable = false, updatable = false)
     private Instant requestedAt;
 
-    /**
-     * When an instruction was first sent to the gateway, set <em>before</em> the call and committed
-     * on its own.
-     *
-     * <p>This is what stops a payout being sent twice. If the call times out we cannot tell whether
-     * CyberPay accepted it, and re-sending an accepted instruction pays the creator twice with
-     * money that was only reserved once. Stamping first means the automatic path takes at most one
-     * attempt per payout, ever, and anything uncertain waits for a human who can check.
-     */
+    /** Committed before dispatch; an uncertain instruction is never sent automatically twice. */
     @Column(name = "dispatch_attempted_at")
     private Instant dispatchAttemptedAt;
 
@@ -112,10 +87,7 @@ public class PayoutRequest {
         return status == PayoutStatus.PAID || status == PayoutStatus.FAILED;
     }
 
-    /**
-     * Claims this payout for one automatic dispatch attempt, returning false if it has already had
-     * one. Committed before the gateway is called — see {@link #dispatchAttemptedAt}.
-     */
+    /** Claims the single automatic dispatch attempt. */
     public boolean claimForDispatch() {
         if (status != PayoutStatus.REQUESTED || dispatchAttemptedAt != null) {
             return false;
@@ -124,10 +96,7 @@ public class PayoutRequest {
         return true;
     }
 
-    /**
-     * Records that an instruction is now with CyberPay. From here the money may or may not have
-     * moved, and only CyberPay can say which — nothing in this class may guess.
-     */
+    /** Marks an instruction whose gateway outcome may still be unknown. */
     public void markProcessing(String gatewayReference) {
         requireStatus(PayoutStatus.REQUESTED, "sent to the gateway");
         this.status = PayoutStatus.PROCESSING;
@@ -141,11 +110,7 @@ public class PayoutRequest {
         this.completedAt = Instant.now();
     }
 
-    /**
-     * Terminal. The caller must reverse the ledger reserve — this class records the outcome and
-     * does not touch balances, but a {@code FAILED} payout whose entries were never reversed is
-     * money the creator has lost, so the two always happen together in {@code PayoutService}.
-     */
+    /** Failure requires the caller to reverse the ledger reserve. */
     public void markFailed(String reason) {
         requireNotTerminal("marked failed");
         this.status = PayoutStatus.FAILED;
