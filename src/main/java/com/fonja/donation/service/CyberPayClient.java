@@ -49,18 +49,7 @@ public class CyberPayClient {
                         .build();
     }
 
-    /**
-     * Opens a hosted checkout session and returns the URL to send the donor to.
-     *
-     * <p>Fonja never handles card details: they are entered on CyberPay's page, which is what keeps
-     * this service outside PCI scope. What we send is the amount, our own reference, and the two
-     * URLs CyberPay should come back to — one for the donor's browser, one for the server-to-server
-     * notification.
-     *
-     * @throws ApiException gatewayUnavailable if CyberPay cannot be reached or refuses the request.
-     *     The caller marks the donation FAILED; nothing is left half-open, because no checkout page
-     *     exists for a request CyberPay never accepted.
-     */
+    /** Starts hosted checkout; Fonja never handles card details. */
     public CyberPayCheckout initiatePayment(
             String merchantReference,
             BigDecimal amount,
@@ -76,8 +65,6 @@ public class CyberPayClient {
         body.put("CustomerId", String.valueOf(donor.getId()));
         body.put("CustomerName", donor.getFullName());
         body.put("CustomerEmail", donor.getEmail());
-        // Sent per transaction rather than configured once in CyberPay's dashboard, so each
-        // environment notifies itself and a developer's tunnel never collects production payments.
         body.put("WebhookUrl", config.getWebhookUrl());
         body.put("ReturnUrl", config.getReturnUrl());
         body.put("IntegrationKey", config.getIntegrationKey());
@@ -109,9 +96,7 @@ public class CyberPayClient {
                 || reference.isBlank()
                 || redirectUrl == null
                 || redirectUrl.isBlank()) {
-            // A 200 that carries no checkout URL is a rejection in disguise — a missing MerchantRef
-            // comes back this way, as code PY02. Log their message; it is the only diagnosis we
-            // get.
+            // CyberPay can reject initiation with HTTP 200 but no checkout URL.
             log.warn(
                     "CyberPay declined initiate for merchantRef={}: code={} message={}",
                     merchantReference,
@@ -124,17 +109,7 @@ public class CyberPayClient {
         return new CyberPayCheckout(reference, redirectUrl, toNaira(data.path("charge")));
     }
 
-    /**
-     * Asks CyberPay what actually happened to a transaction.
-     *
-     * <p>The verdict is {@code data.status}, not the envelope's {@code succeeded} flag: an
-     * abandoned transaction comes back HTTP 200 with {@code succeeded: false} and {@code code:
-     * "PY01"}, which is a perfectly successful call reporting an unsuccessful payment. Reading the
-     * flag instead of the status would turn every abandonment into a retry loop.
-     *
-     * @throws ApiException gatewayUnavailable if CyberPay cannot be reached or answers with
-     *     something this cannot read — the caller turns that into a 503 and CyberPay redelivers
-     */
+    /** Re-queries payment status; {@code data.status} is the verdict. */
     public CyberPayTransaction requery(String transactionReference) {
         JsonNode body;
         try {
@@ -142,9 +117,7 @@ public class CyberPayClient {
                     restClient
                             .get()
                             .uri("/api/v1/payments/{reference}", transactionReference)
-                            // Not documented on this endpoint — their Postman example sends no
-                            // headers at all — but sending our own key to our own gateway costs
-                            // nothing and avoids a 401 if they ever start requiring it.
+                            // Include the key even though re-query docs omit it.
                             .header("ApiKey", config.getApiKey())
                             .retrieve()
                             .body(JsonNode.class);
@@ -171,20 +144,11 @@ public class CyberPayClient {
                 data.path("reference").asString(transactionReference),
                 data.path("status").asString(null),
                 toNaira(data.path("amount")),
-                // Absent from their documented response, so treat it as a bonus: a missing node
-                // reads as null and the donation simply keeps a null payment method, which is
-                // display metadata and nothing the ledger depends on.
+                // Payment channel is optional display metadata.
                 data.path("paymentChannel").asString(null));
     }
 
-    /**
-     * Converts CyberPay's integer kobo into naira.
-     *
-     * <p><strong>Confirmed against a live staging transaction on 2026-08-27:</strong> a ₦100
-     * donation came back as {@code "Amount": 10000}. Their documentation still never states the
-     * unit, so the amount check in {@code DonationService} stays — it is what would catch a change
-     * on their side before a creator was credited a hundred times what a donor gave.
-     */
+    /** CyberPay amounts are kobo (confirmed against staging on 2026-08-27). */
     private static BigDecimal toNaira(JsonNode amount) {
         if (amount == null || !amount.isNumber()) {
             return null;
@@ -192,13 +156,7 @@ public class CyberPayClient {
         return amount.decimalValue().movePointLeft(KOBO_PER_NAIRA_EXPONENT);
     }
 
-    /**
-     * The inverse, for outbound amounts. {@link RoundingMode#UNNECESSARY} is an assertion, not a
-     * rounding policy: a donation is validated to two decimal places, so shifting it two places
-     * left must land exactly on an integer. If it ever does not, the amount was built wrong
-     * somewhere upstream and throwing is far better than quietly sending CyberPay a rounded figure
-     * that no longer matches the donation the ledger will check it against.
-     */
+    /** Rejects amounts that cannot convert to whole kobo exactly. */
     private static long toKobo(BigDecimal naira) {
         return naira.movePointRight(KOBO_PER_NAIRA_EXPONENT)
                 .setScale(0, RoundingMode.UNNECESSARY)
