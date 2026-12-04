@@ -45,6 +45,11 @@ spring:
         # rotation, not just a client id. Google is the Day 1 provider.
 
 fonja:
+  admin:
+    bootstrap:
+      # Keep disabled except for the one deployment where the first admin is provisioned.
+      enabled: ${FONJA_ADMIN_BOOTSTRAP_ENABLED:false}
+      email: ${FONJA_ADMIN_BOOTSTRAP_EMAIL:}
   auth:
     # No default — the app refuses to start without it, on purpose. A fallback
     # here would ship a signing key that is public in the repository.

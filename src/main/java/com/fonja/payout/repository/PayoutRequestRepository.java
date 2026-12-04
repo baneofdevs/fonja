@@ -36,4 +36,6 @@ public interface PayoutRequestRepository extends JpaRepository<PayoutRequest, Lo
     long countByStatusAndDispatchAttemptedAtIsNotNull(PayoutStatus status);
 
     long countByStatus(PayoutStatus status);
+
+    long countByStatusIn(List<PayoutStatus> statuses);
 }

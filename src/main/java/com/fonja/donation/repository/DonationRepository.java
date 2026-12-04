@@ -4,6 +4,7 @@ import com.fonja.donation.dto.CampaignFunding;
 import com.fonja.donation.dto.DonationTotals;
 import com.fonja.donation.entity.Donation;
 import com.fonja.donation.entity.DonationStatus;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
@@ -17,38 +18,25 @@ import org.springframework.data.repository.query.Param;
 
 public interface DonationRepository extends JpaRepository<Donation, Long> {
 
-    /**
-     * Resolves a CyberPay notification back to the donation it belongs to. Backed by the unique
-     * constraint {@code uk_donations_gateway_reference}, which is what makes a webhook retry find
-     * the same row instead of creating a second one.
-     */
+    /** The unique gateway reference makes webhook retries resolve to the same donation. */
     Optional<Donation> findByGatewayReference(String gatewayReference);
 
-    /**
-     * The fallback lookup for a webhook. If the initiate call reached CyberPay but our response
-     * handling died before storing their reference, this is the only handle left on the donation —
-     * and CyberPay echoes our {@code MerchantRef} back on every notification.
-     */
+    /** Fallback when CyberPay accepted initiation before its reference was saved. */
     Optional<Donation> findByMerchantReference(String merchantReference);
 
-    /**
-     * A page of donations for the sweep to re-query, oldest first.
-     *
-     * <p>Bounded at both ends. The recent end skips checkouts a donor may still be sitting on; the
-     * old end stops the sweep re-querying long-dead rows forever, which would grow into a permanent
-     * hourly cost that never resolves anything. Backed by {@code idx_donations_status_created_at}.
-     */
+    /** Bounded sweep batch; skips active checkouts and old unresolved donations. */
     List<Donation> findTop100ByStatusAndCreatedAtBetweenOrderByCreatedAtAsc(
             DonationStatus status, Instant from, Instant to);
 
     /** How many donations the sweep has given up on, for the one warning line it logs per run. */
     long countByStatusAndCreatedAtBefore(DonationStatus status, Instant before);
 
-    /**
-     * Raised totals for a set of campaigns in one query, so a page of the public feed costs one
-     * aggregate rather than one per card. Campaigns with no settled donation are simply absent from
-     * the result — the caller fills those in as zero.
-     */
+    long countByStatusAndCreatedAtBetween(DonationStatus status, Instant from, Instant to);
+
+    @Query("select coalesce(sum(d.amount), 0) from Donation d where d.status = :status")
+    BigDecimal sumAmountByStatus(@Param("status") DonationStatus status);
+
+    /** Aggregates feed totals in one query; missing campaigns have zero raised. */
     @Query(
             "select new com.fonja.donation.dto.CampaignFunding("
                     + "d.campaign.id, sum(d.amount), count(d))"

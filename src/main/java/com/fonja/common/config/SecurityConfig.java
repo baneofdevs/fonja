@@ -26,15 +26,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.web.SecurityFilterChain;
 
-/**
- * Two chains, deliberately separate:
- *
- * <ul>
- *   <li>{@code /api/**} is stateless and authenticates with the internal JWT only.
- *   <li>The OAuth2 handshake endpoints need a session to hold the authorization request between the
- *       redirect out and the callback back, so they cannot live under a stateless policy.
- * </ul>
- */
+/** API requests use JWTs; the OAuth2 handshake uses a separate session-based chain. */
 @Configuration
 @EnableWebSecurity
 @EnableConfigurationProperties(OAuth2Config.class)
@@ -62,35 +54,20 @@ public class SecurityConfig {
                 .authorizeHttpRequests(
                         auth ->
                                 auth
-                                        // CyberPay posts here with no user token, so Spring
-                                        // Security
-                                        // cannot gate it — the handler authenticates the caller
-                                        // itself by verifying the `Cyberpay-Signature` header
-                                        // (HMAC-SHA512 of the raw body, keyed with our integration
-                                        // key). Even with a valid signature it re-queries CyberPay
-                                        // for the transaction's true status before writing to the
-                                        // ledger, and it tolerates duplicates: CyberPay redelivers
-                                        // hourly for 72 hours until it gets a 2xx. See spec §5.
+                                        // The webhook authenticates by signature and re-queries
+                                        // CyberPay before recording a payment.
                                         .requestMatchers("/api/v1/donations/webhook/**")
                                         .permitAll()
                                         // Sign-up, login, code and password-reset routes: each is
                                         // how a caller without a token gets one.
                                         .requestMatchers("/api/v1/auth/**")
                                         .permitAll()
-                                        // One pattern rather than a rule per module: a new module's
-                                        // admin endpoints are protected the moment they are
-                                        // written,
-                                        // instead of falling through to merely-authenticated
-                                        // because
-                                        // someone forgot to come back here.
+                                        // Protect admin routes across modules.
                                         .requestMatchers("/api/v1/*/admin/**")
                                         .hasRole("ADMIN")
-                                        // The public feed and a campaign's page: the two reads a
-                                        // visitor needs before deciding to sign up. Only these two
-                                        // GETs — the numeric constraint on the id keeps /me and any
-                                        // future /something route authenticated — and a bearer
-                                        // token sent anyway is still decoded, so the same route
-                                        // can show a creator their own draft.
+                                        .requestMatchers("/api/v1/admin/**")
+                                        .hasRole("ADMIN")
+                                        // Only public campaign and category reads bypass login.
                                         .requestMatchers(
                                                 HttpMethod.GET,
                                                 "/api/v1/campaigns",
@@ -130,10 +107,7 @@ public class SecurityConfig {
                 .build();
     }
 
-    /**
-     * Maps the {@code roles} claim onto {@code ROLE_*} authorities, which is what {@code
-     * hasRole("ADMIN")} above matches against.
-     */
+    /** Maps JWT roles to Spring Security authorities. */
     @Bean
     public JwtAuthenticationConverter jwtAuthenticationConverter() {
         JwtGrantedAuthoritiesConverter authorities = new JwtGrantedAuthoritiesConverter();
@@ -145,10 +119,7 @@ public class SecurityConfig {
         return converter;
     }
 
-    /**
-     * BCrypt at the default strength (10): about 100 ms a hash, slow enough to make a stolen table
-     * expensive to crack and fast enough that login does not drag.
-     */
+    /** BCrypt uses the default strength. */
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();

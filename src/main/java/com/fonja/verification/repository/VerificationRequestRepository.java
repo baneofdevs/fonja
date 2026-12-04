@@ -16,4 +16,6 @@ public interface VerificationRequestRepository extends JpaRepository<Verificatio
             VerificationStatus status, Pageable pageable);
 
     Optional<VerificationRequest> findFirstByUserIdOrderBySubmittedAtDesc(Long userId);
+
+    long countByStatus(VerificationStatus status);
 }
