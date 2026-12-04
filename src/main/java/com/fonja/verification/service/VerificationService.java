@@ -7,13 +7,17 @@ import com.fonja.user.entity.User;
 import com.fonja.user.service.UserService;
 import com.fonja.verification.dto.SubmitVerificationRequest;
 import com.fonja.verification.dto.VerificationRequestResponse;
+import com.fonja.verification.dto.VerifyIdentityRequest;
 import com.fonja.verification.entity.*;
 import com.fonja.verification.repository.VerificationDocumentRepository;
 import com.fonja.verification.repository.VerificationRequestRepository;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -23,33 +27,33 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
-/**
- * The single creator-verification gate. Approval is what turns a donor into a creator: it sets
- * {@code verified} and grants {@code CREATOR} in one step, and it happens once — future campaign
- * Launches skip this entirely (technical spec §4.2).
- */
+/** Creator verification grants the permanent verified status and CREATOR role. */
 @Service
 public class VerificationService {
 
     private static final Logger log = LoggerFactory.getLogger(VerificationService.class);
+    private static final int MAX_PROVIDER_MATCH_ATTEMPTS = 5;
 
     private final VerificationRequestRepository requestRepository;
     private final VerificationDocumentRepository documentRepository;
     private final StorageService storageService;
     private final UserService userService;
     private final ApplicationEventPublisher events;
+    private final VerifyMeClient verifyMeClient;
 
     public VerificationService(
             VerificationRequestRepository requestRepository,
             VerificationDocumentRepository documentRepository,
             StorageService storageService,
             UserService userService,
-            ApplicationEventPublisher events) {
+            ApplicationEventPublisher events,
+            VerifyMeClient verifyMeClient) {
         this.requestRepository = requestRepository;
         this.documentRepository = documentRepository;
         this.storageService = storageService;
         this.userService = userService;
         this.events = events;
+        this.verifyMeClient = verifyMeClient;
     }
 
     @Transactional
@@ -78,11 +82,7 @@ public class VerificationService {
         return VerificationRequestResponse.from(request, List.of());
     }
 
-    /**
-     * Business and NGO verification is against a registration number; individual verification is
-     * against a government ID document, so a registration number on an INDIVIDUAL request is
-     * meaningless and is dropped rather than stored.
-     */
+    /** Individuals do not store a business registration number. */
     private String normaliseRegistrationNumber(SubmitVerificationRequest command) {
         boolean requiresRegistration =
                 command.type() == VerificationType.BUSINESS
@@ -99,6 +99,87 @@ public class VerificationService {
         return null;
     }
 
+    /** A single registry check can approve a creator without uploaded documents. */
+    @Transactional
+    public VerificationRequestResponse checkIdentity(
+            Long userId, Long requestId, VerifyIdentityRequest command) {
+        VerificationRequest request = requireOwnedRequestForUpdate(userId, requestId);
+        if (!request.isPending()) {
+            throw ApiException.conflict(
+                    "Verification request " + requestId + " is already reviewed");
+        }
+        if (request.getProviderCheckAttempts() >= MAX_PROVIDER_MATCH_ATTEMPTS) {
+            throw ApiException.conflict(
+                    "Identity check attempts exhausted; upload a document for manual review");
+        }
+        VerifyMeClient.CheckResult result =
+                switch (request.getType()) {
+                    case INDIVIDUAL -> verifyIndividual(command);
+                    case BUSINESS, NGO -> verifyOrganization(request, command);
+                };
+        request.recordProviderCheck(result.status());
+        if (result.status() == ProviderCheckStatus.MATCHED) {
+            request.approveAutomatically(result.verifiedName());
+            userService.markVerified(userId);
+            events.publishEvent(
+                    new NotificationEvent.VerificationReviewed(
+                            Recipient.of(request.getUser()), true, null));
+        }
+        log.info("Verification request id={} provider check result={}", requestId, result.status());
+        return toResponse(request);
+    }
+
+    private VerifyMeClient.CheckResult verifyIndividual(VerifyIdentityRequest command) {
+        if (command == null || command.identityType() == null) {
+            throw ApiException.badRequest("identityType is required for individual verification");
+        }
+        String number = command.identityNumber();
+        if (number == null || !number.matches("[A-Za-z0-9-]{5,40}")) {
+            throw ApiException.badRequest("A valid identityNumber is required");
+        }
+        if (command.identityType() == IdentityDocumentType.NIN && !number.matches("[0-9]{11}")) {
+            throw ApiException.badRequest("NIN must contain 11 digits");
+        }
+        requireLegalName(command.firstName(), "firstName");
+        requireLegalName(command.lastName(), "lastName");
+        if (command.dateOfBirth() == null
+                || !command.dateOfBirth().isBefore(java.time.LocalDate.now())) {
+            throw ApiException.badRequest("A past dateOfBirth is required");
+        }
+        return verifyMeClient.checkIndividual(command);
+    }
+
+    private VerifyMeClient.CheckResult verifyOrganization(
+            VerificationRequest request, VerifyIdentityRequest command) {
+        if (command == null) {
+            throw ApiException.badRequest("CAC details are required");
+        }
+        String name = requireLegalName(command.registeredName(), "registeredName");
+        CacRegistrationType type =
+                request.getType() == VerificationType.NGO
+                        ? CacRegistrationType.INCORPORATED_TRUSTEE
+                        : command.cacType();
+        if (type == null
+                || type == CacRegistrationType.INCORPORATED_TRUSTEE
+                        && request.getType() != VerificationType.NGO) {
+            throw ApiException.badRequest(
+                    "cacType must be LIMITED_COMPANY or BUSINESS_NAME for a business");
+        }
+        String number = request.getRegistrationNumber();
+        if (number == null || !number.matches("[A-Za-z0-9/-]{3,40}")) {
+            throw ApiException.badRequest("A valid registrationNumber is required");
+        }
+        return verifyMeClient.checkCac(number, type, name);
+    }
+
+    private static String requireLegalName(String value, String field) {
+        if (value == null || value.isBlank() || value.length() > 255) {
+            throw ApiException.badRequest(
+                    field + " is required and must be at most 255 characters");
+        }
+        return value.trim();
+    }
+
     @Transactional
     public VerificationRequestResponse uploadDocument(
             Long userId, Long requestId, DocType docType, MultipartFile file) {
@@ -107,7 +188,10 @@ public class VerificationService {
         }
 
         VerificationRequest request = requireOwnedRequest(userId, requestId);
-        if (!request.isPending()) {
+        boolean missingLegacyEvidence =
+                request.getStatus() == VerificationStatus.APPROVED
+                        && request.getVerifiedPayoutName() == null;
+        if (!request.isPending() && !missingLegacyEvidence) {
             throw ApiException.conflict(
                     "Verification request " + requestId + " has already been reviewed");
         }
@@ -128,11 +212,7 @@ public class VerificationService {
         return toResponse(request);
     }
 
-    /**
-     * Reads just the leading bytes to identify the file. An admin reviewer opens whatever is
-     * uploaded here, so the upload path is the place to refuse anything that is not a document —
-     * the size cap in {@code application.yml} is not by itself a content check.
-     */
+    /** Detects format from file bytes, not the supplied filename. */
     private DocumentFormat requireSupportedFormat(MultipartFile file) {
         byte[] header = new byte[DocumentFormat.HEADER_BYTES];
         int read;
@@ -173,17 +253,20 @@ public class VerificationService {
         return toResponse(requireRequest(requestId));
     }
 
-    /**
-     * Admin approval. Sets the request APPROVED and promotes the user in the same transaction — a
-     * half-applied approval would leave a user who has been told they are verified but cannot
-     * launch a campaign.
-     */
+    /** Approval and creator promotion share one transaction. */
     @Transactional
-    public VerificationRequestResponse approve(Long adminUserId, Long requestId) {
-        VerificationRequest request = requireRequest(requestId);
+    public VerificationRequestResponse approve(
+            Long adminUserId, Long requestId, String payoutName) {
+        String approvedName = requirePayoutName(payoutName);
+        VerificationRequest request = requireRequestForUpdate(requestId);
+        if (!request.isPending()) {
+            throw ApiException.conflict(
+                    "Verification request " + requestId + " is already " + request.getStatus());
+        }
+        requireApprovalDocuments(request);
         User admin = userService.requireById(adminUserId);
 
-        transition(() -> request.approve(admin));
+        transition(() -> request.approve(admin, approvedName));
         userService.markVerified(request.getUser().getId());
         events.publishEvent(
                 new NotificationEvent.VerificationReviewed(
@@ -194,8 +277,70 @@ public class VerificationService {
     }
 
     @Transactional
+    public VerificationRequestResponse correctPayoutName(
+            Long adminUserId, Long requestId, String payoutName) {
+        String correctedName = requirePayoutName(payoutName);
+        VerificationRequest request = requireRequestForUpdate(requestId);
+        if (request.getStatus() != VerificationStatus.APPROVED) {
+            throw ApiException.conflict(
+                    "Only approved requests can receive a verified payout name");
+        }
+        requireApprovalDocuments(request);
+        User admin = userService.requireById(adminUserId);
+        transition(() -> request.correctPayoutName(admin, correctedName));
+        log.info(
+                "Verified payout name corrected for request id={} by admin id={}",
+                requestId,
+                adminUserId);
+        return toResponse(request);
+    }
+
+    /** Empty for historical approvals that have not had their account holder name reviewed yet. */
+    @Transactional(readOnly = true)
+    public Optional<String> verifiedPayoutName(Long userId) {
+        return requestRepository
+                .findFirstByUserIdAndStatusOrderByReviewedAtDesc(
+                        userId, VerificationStatus.APPROVED)
+                .map(VerificationRequest::getVerifiedPayoutName)
+                .filter(name -> !name.isBlank());
+    }
+
+    private static String requirePayoutName(String name) {
+        if (name == null || name.isBlank()) {
+            throw ApiException.badRequest("verifiedPayoutName is required");
+        }
+        String trimmed = name.trim();
+        if (trimmed.length() > 255) {
+            throw ApiException.badRequest("verifiedPayoutName must be at most 255 characters");
+        }
+        return trimmed;
+    }
+
+    /** Manual review requires only the basic identity or CAC registration document. */
+    private void requireApprovalDocuments(VerificationRequest request) {
+        Set<DocType> uploaded = EnumSet.noneOf(DocType.class);
+        documentRepository.findByVerificationRequestIdOrderByUploadedAtAsc(request.getId()).stream()
+                .map(VerificationDocument::getDocType)
+                .forEach(uploaded::add);
+
+        switch (request.getType()) {
+            case INDIVIDUAL -> {
+                if (!uploaded.contains(DocType.GOVERNMENT_ID)) {
+                    throw ApiException.conflict("A government ID is required before approval");
+                }
+            }
+            case BUSINESS, NGO -> {
+                if (!uploaded.contains(DocType.BUSINESS_REG_CERT)) {
+                    throw ApiException.conflict(
+                            "A registration certificate is required before approval");
+                }
+            }
+        }
+    }
+
+    @Transactional
     public VerificationRequestResponse reject(Long adminUserId, Long requestId, String reason) {
-        VerificationRequest request = requireRequest(requestId);
+        VerificationRequest request = requireRequestForUpdate(requestId);
         User admin = userService.requireById(adminUserId);
 
         transition(() -> request.reject(admin, reason));
@@ -221,10 +366,7 @@ public class VerificationService {
                 document.getDocType(), storageService.retrieve(document.getFileReference()));
     }
 
-    /**
-     * Turns the entity's own "already decided" guard into an API-level conflict. Two admins opening
-     * the same queue item is ordinary, not exceptional.
-     */
+    /** Maps an invalid review transition to an API conflict. */
     private void transition(Runnable transition) {
         try {
             transition.run();
@@ -242,11 +384,28 @@ public class VerificationService {
                                         "Verification request " + requestId + " not found"));
     }
 
+    private VerificationRequest requireRequestForUpdate(Long requestId) {
+        return requestRepository
+                .findByIdForUpdate(requestId)
+                .orElseThrow(
+                        () ->
+                                ApiException.notFound(
+                                        "Verification request " + requestId + " not found"));
+    }
+
     private VerificationRequest requireOwnedRequest(Long userId, Long requestId) {
         VerificationRequest request = requireRequest(requestId);
         if (!request.getUser().getId().equals(userId)) {
             // Same response as a missing request: telling a caller that someone
             // else's request exists is itself a leak.
+            throw ApiException.notFound("Verification request " + requestId + " not found");
+        }
+        return request;
+    }
+
+    private VerificationRequest requireOwnedRequestForUpdate(Long userId, Long requestId) {
+        VerificationRequest request = requireRequestForUpdate(requestId);
+        if (!request.getUser().getId().equals(userId)) {
             throw ApiException.notFound("Verification request " + requestId + " not found");
         }
         return request;

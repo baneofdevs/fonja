@@ -1,5 +1,6 @@
 package com.fonja.verification.dto;
 
+import com.fonja.verification.entity.ProviderCheckStatus;
 import com.fonja.verification.entity.VerificationDocument;
 import com.fonja.verification.entity.VerificationRequest;
 import com.fonja.verification.entity.VerificationStatus;
@@ -14,14 +15,16 @@ public record VerificationRequestResponse(
         String registrationNumber,
         VerificationStatus status,
         String rejectionReason,
+        String verifiedPayoutName,
+        ProviderCheckStatus providerCheckStatus,
+        Instant providerCheckedAt,
+        int providerCheckAttempts,
         Instant submittedAt,
         Instant reviewedAt,
         List<DocumentSummary> documents) {
 
     /**
-     * Document metadata only. The storage reference is intentionally absent — clients fetch bytes
-     * through the download endpoint, which authorises the caller; handing out the reference would
-     * bypass that.
+     * Storage references stay private; documents are downloaded through the authorized endpoint.
      */
     public record DocumentSummary(
             Long id, com.fonja.verification.entity.DocType docType, Instant uploadedAt) {
@@ -41,6 +44,10 @@ public record VerificationRequestResponse(
                 request.getRegistrationNumber(),
                 request.getStatus(),
                 request.getRejectionReason(),
+                request.getVerifiedPayoutName(),
+                request.getProviderCheckStatus(),
+                request.getProviderCheckedAt(),
+                request.getProviderCheckAttempts(),
                 request.getSubmittedAt(),
                 request.getReviewedAt(),
                 documents.stream().map(DocumentSummary::from).toList());

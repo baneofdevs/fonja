@@ -39,6 +39,11 @@ spring:
         # Apple login requires rotating a signed client secret.
 
 fonja:
+  verifyme:
+    base-url: ${VERIFYME_BASE_URL:https://vapi.verifyme.ng}
+    secret-key: ${VERIFYME_SECRET_KEY:}
+    connect-timeout: ${VERIFYME_CONNECT_TIMEOUT:5s}
+    read-timeout: ${VERIFYME_READ_TIMEOUT:15s}
   admin:
     bootstrap:
       # Keep disabled except for the one deployment where the first admin is provisioned.
