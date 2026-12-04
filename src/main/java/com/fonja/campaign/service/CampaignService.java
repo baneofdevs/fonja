@@ -105,16 +105,27 @@ public class CampaignService {
                         userId, CampaignLifecycleState.CANCELLED, pageable));
     }
 
-    /**
-     * The public feed: campaigns anyone can browse and donate to, which is exactly the ACTIVE set.
-     *
-     * <p>Not owner-scoped and not authenticated — a visitor deciding whether to sign up is the
-     * whole point. COMPLETED and EXPIRED campaigns are readable by id but deliberately kept out of
-     * the feed: a feed is a list of things you can still give to.
-     *
-     * @param category a category slug; null or blank for every category
-     * @param q free-text match on title and location; null or blank for no filter
-     */
+    /** All visible campaigns and new campaigns in adjacent Nigeria-calendar windows. */
+    @Transactional(readOnly = true)
+    public DashboardCounts dashboardCounts(
+            Long userId, Instant currentStart, Instant previousStart, Instant now) {
+        return new DashboardCounts(
+                campaignRepository.countByCreatorIdAndLifecycleStateNot(
+                        userId, CampaignLifecycleState.CANCELLED),
+                campaignRepository
+                        .countByCreatorIdAndLifecycleStateNotAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+                                userId, CampaignLifecycleState.CANCELLED, currentStart, now),
+                campaignRepository
+                        .countByCreatorIdAndLifecycleStateNotAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+                                userId,
+                                CampaignLifecycleState.CANCELLED,
+                                previousStart,
+                                currentStart));
+    }
+
+    public record DashboardCounts(long total, long current, long previous) {}
+
+    /** Public feed of active campaigns; null category or query means no filter. */
     @Transactional(readOnly = true)
     public Page<CampaignResponse> publicFeed(
             String category, String q, CampaignFeedSort sort, Pageable pageable) {
@@ -153,28 +164,13 @@ public class CampaignService {
         return toResponsePage(page);
     }
 
-    /**
-     * Gets one campaign by id.
-     *
-     * <p>Two audiences share this read. The creator sees their own campaign in any state except
-     * cancelled, so they can keep editing a draft or read a rejection reason. Everyone else —
-     * including no one at all, since {@code viewerId} is null for an anonymous visitor — sees only
-     * what {@link CampaignLifecycleState#isPubliclyVisible()} allows. Both refusals are a 404: a
-     * draft's existence is the creator's business until they launch it.
-     */
+    /** Returns owner-visible or public campaigns; hidden campaigns respond as not found. */
     @Transactional(readOnly = true)
     public CampaignResponse getCampaignById(Long viewerId, Long campaignId) {
         return toResponse(requireVisibleCampaign(viewerId, campaignId));
     }
 
-    /**
-     * The visibility rule behind {@link #getCampaignById}, as an entity, for other modules that
-     * list things belonging to a campaign — the donation module's supporter list must not reveal a
-     * draft's donors any more than the campaign itself.
-     *
-     * @param viewerId null for an anonymous visitor
-     * @throws ApiException notFound if the campaign does not exist or this viewer may not see it
-     */
+    /** Applies campaign visibility to reads from other modules. */
     @Transactional(readOnly = true)
     public Campaign requireVisibleCampaign(Long viewerId, Long campaignId) {
         Campaign campaign = findCampaignOrThrow(campaignId);
@@ -190,20 +186,7 @@ public class CampaignService {
         return campaign;
     }
 
-    /**
-     * Resolves a campaign that is currently able to accept money, for the donation module.
-     *
-     * <p>Not owner-scoped, unlike every other read here — a donor is by definition not the creator.
-     * The guard is the lifecycle instead: only an ACTIVE campaign has been approved by an admin and
-     * has a verified creator behind it, so this is the single place that decides a campaign may be
-     * paid into.
-     *
-     * <p>Returns the entity rather than a DTO because the caller needs the creator to credit, and
-     * the currency to record the donation in.
-     *
-     * @throws ApiException notFound if no such campaign exists, conflict if it exists but is not
-     *     taking donations
-     */
+    /** Only active campaigns can receive donations. */
     @Transactional(readOnly = true)
     public Campaign requireCampaignAcceptingDonations(Long campaignId) {
         Campaign campaign =
@@ -215,9 +198,7 @@ public class CampaignService {
                                                 "Campaign " + campaignId + " not found"));
 
         if (campaign.getLifecycleState() != CampaignLifecycleState.ACTIVE) {
-            // Deliberately names the state. Unlike the owner-scoped reads, there is nothing to hide
-            // here: the campaign is public once active, and a donor who has just been refused
-            // deserves to know whether it ended, was cancelled, or was never approved.
+            // Public campaigns can disclose why they no longer accept donations.
             throw ApiException.conflict(
                     "Campaign "
                             + campaignId
@@ -236,14 +217,7 @@ public class CampaignService {
         return campaign;
     }
 
-    /**
-     * Partially updates a campaign.
-     *
-     * <p>Content fields stay editable until the campaign ends. The fundraising terms — goal,
-     * currency and deadline — are frozen once it leaves DRAFT: donations are recorded against a
-     * campaign's currency and counted towards its goal, so moving either after money starts
-     * arriving would silently rewrite what donors gave to.
-     */
+    /** Fundraising terms freeze when a campaign leaves DRAFT. */
     @Transactional
     public CampaignResponse updateCampaign(
             Long userId, Long campaignId, UpdateCampaignRequest request) {
@@ -352,15 +326,7 @@ public class CampaignService {
         return toResponse(campaign);
     }
 
-    /**
-     * Creator submits a draft for admin review: DRAFT -> PENDING_REVIEW.
-     *
-     * <p>The Launch gate (technical spec §4.2, §4.3): an already-verified creator passes straight
-     * through. An unverified creator passes as soon as they have a verification request in flight —
-     * the campaign then queues for review while an admin works through their documents. Approval is
-     * still gated on {@code verified}, which {@link #readinessBlocker} enforces at review time, so
-     * nothing can go live on the strength of an unapproved submission.
-     */
+    /** Launch allows a pending identity check; approval still requires a verified creator. */
     @Transactional
     public CampaignResponse submitForReview(Long userId, Long campaignId) {
         Campaign campaign = findOwnedCampaignOrThrow(userId, campaignId);
@@ -417,17 +383,7 @@ public class CampaignService {
         return toResponse(campaign);
     }
 
-    /**
-     * ACTIVE -> COMPLETED once settled donations cover the goal. Called by the donation module
-     * right after it records a settlement, inside the same transaction.
-     *
-     * <p>Idempotent and quiet: a campaign that is not ACTIVE, or is still short of its goal, is
-     * left alone and {@code false} is returned. Donations already in flight when the goal is hit
-     * still settle normally — settlement never checks the campaign's state — so a donor
-     * mid-checkout is not refused after paying.
-     *
-     * @return true if this call completed the campaign
-     */
+    /** Completes an active campaign at its goal; returns false if no transition occurs. */
     @Transactional
     public boolean completeIfGoalReached(Long campaignId) {
         Campaign campaign = findCampaignOrThrow(campaignId);
@@ -460,11 +416,7 @@ public class CampaignService {
     }
 
     /**
-     * Hard-deletes a draft; soft-deletes (cancels) anything already submitted or live.
-     *
-     * <p>TODO (Day 3, with the donation module): cancelling a campaign that has already taken
-     * donations needs a refund decision before it can be allowed. Today no donation can exist —
-     * {@code DonationService} is still a stub — so there is nothing to strand.
+     * Deletes drafts and cancels other campaigns. TODO: define refunds for funded cancellations.
      */
     @Transactional
     public void deleteCampaign(Long userId, Long campaignId) {
@@ -497,9 +449,7 @@ public class CampaignService {
                 .isPresent();
     }
 
-    // Maps a campaign entity to its response DTO. creatorId always comes off the entity: deriving
-    // it
-    // from the calling user would report the viewer as the creator on any non-owner read path.
+    // Use the entity's creator, even when the viewer is someone else.
     private CampaignResponse toResponse(Campaign campaign) {
         List<CampaignResponse.CampaignImageResponse> images =
                 campaignImageRepository
@@ -585,10 +535,7 @@ public class CampaignService {
                 .build();
     }
 
-    /**
-     * The note is the creator's label for a cause none of the categories fit, so it is only kept
-     * alongside "others"; anywhere else it would contradict the category it sits next to.
-     */
+    /** Keeps a custom cause note only with the "others" category. */
     private static String categoryNoteFor(Category category, String note) {
         if (note == null || note.isBlank()) {
             return null;
@@ -640,9 +587,7 @@ public class CampaignService {
         return campaign;
     }
 
-    // Runs a lifecycle transition, converting an illegal-transition failure into a conflict
-    // response. Deliberately narrow: an unrelated IllegalStateException from inside the transition
-    // is a bug and should surface as a 500, not a 409.
+    // Only invalid lifecycle transitions become conflicts.
     private void transition(Runnable transition) {
         try {
             transition.run();
