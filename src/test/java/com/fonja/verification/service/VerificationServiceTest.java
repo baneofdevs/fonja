@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -15,7 +17,11 @@ import com.fonja.user.entity.AuthProvider;
 import com.fonja.user.entity.User;
 import com.fonja.user.service.UserService;
 import com.fonja.verification.dto.SubmitVerificationRequest;
+import com.fonja.verification.dto.VerifyIdentityRequest;
+import com.fonja.verification.entity.CacRegistrationType;
 import com.fonja.verification.entity.DocType;
+import com.fonja.verification.entity.IdentityDocumentType;
+import com.fonja.verification.entity.ProviderCheckStatus;
 import com.fonja.verification.entity.VerificationDocument;
 import com.fonja.verification.entity.VerificationRequest;
 import com.fonja.verification.entity.VerificationStatus;
@@ -23,6 +29,7 @@ import com.fonja.verification.entity.VerificationType;
 import com.fonja.verification.repository.VerificationDocumentRepository;
 import com.fonja.verification.repository.VerificationRequestRepository;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,11 +43,7 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.multipart.MultipartFile;
 
-/**
- * Covers the verification gate's own rules, with the upload path first: an admin reviewer opens
- * whatever lands here, so what the endpoint accepts is a security boundary, not a formatting
- * preference.
- */
+/** Tests verification approval, fallback review, and document validation. */
 @ExtendWith(MockitoExtension.class)
 class VerificationServiceTest {
 
@@ -54,6 +57,7 @@ class VerificationServiceTest {
     @Mock private StorageService storageService;
     @Mock private UserService userService;
     @Mock private ApplicationEventPublisher events;
+    @Mock private VerifyMeClient verifyMeClient;
 
     private VerificationService verificationService;
 
@@ -61,7 +65,12 @@ class VerificationServiceTest {
     void setUp() {
         verificationService =
                 new VerificationService(
-                        requestRepository, documentRepository, storageService, userService, events);
+                        requestRepository,
+                        documentRepository,
+                        storageService,
+                        userService,
+                        events,
+                        verifyMeClient);
     }
 
     private User user(Long id, boolean verified) {
@@ -74,19 +83,41 @@ class VerificationServiceTest {
     }
 
     private VerificationRequest pendingRequest() {
+        return pendingRequest(VerificationType.INDIVIDUAL);
+    }
+
+    private VerificationRequest pendingRequest(VerificationType type) {
         VerificationRequest request =
-                new VerificationRequest(user(USER_ID, false), VerificationType.INDIVIDUAL, null);
+                new VerificationRequest(
+                        user(USER_ID, false),
+                        type,
+                        type == VerificationType.INDIVIDUAL ? null : "RC12345");
         ReflectionTestUtils.setField(request, "id", REQUEST_ID);
         return request;
     }
 
     private void givenRequest(VerificationRequest request) {
-        when(requestRepository.findById(REQUEST_ID)).thenReturn(Optional.of(request));
+        lenient().when(requestRepository.findById(REQUEST_ID)).thenReturn(Optional.of(request));
+        lenient()
+                .when(requestRepository.findByIdForUpdate(REQUEST_ID))
+                .thenReturn(Optional.of(request));
+    }
+
+    private void givenCheckRequest(VerificationRequest request) {
+        when(requestRepository.findByIdForUpdate(REQUEST_ID)).thenReturn(Optional.of(request));
     }
 
     private void givenNoDocuments() {
         when(documentRepository.findByVerificationRequestIdOrderByUploadedAtAsc(REQUEST_ID))
                 .thenReturn(List.of());
+    }
+
+    private void givenDocuments(VerificationRequest request, DocType... types) {
+        when(documentRepository.findByVerificationRequestIdOrderByUploadedAtAsc(REQUEST_ID))
+                .thenReturn(
+                        java.util.Arrays.stream(types)
+                                .map(type -> new VerificationDocument(request, type, "stored.pdf"))
+                                .toList());
     }
 
     private static MultipartFile file(String name, byte[] content) {
@@ -171,7 +202,7 @@ class VerificationServiceTest {
     @Test
     void cannotUploadToAnAlreadyReviewedRequest() {
         VerificationRequest request = pendingRequest();
-        request.approve(user(ADMIN_ID, false));
+        request.approve(user(ADMIN_ID, false), "A B");
         givenRequest(request);
 
         assertThatThrownBy(
@@ -184,6 +215,21 @@ class VerificationServiceTest {
                 .isInstanceOf(ApiException.class)
                 .extracting(e -> ((ApiException) e).getResponseCode())
                 .isEqualTo(ResponseCode.CONFLICT);
+    }
+
+    @Test
+    void olderApprovedRequestCanAddMissingEvidenceBeforeNameBackfill() {
+        VerificationRequest request = pendingRequest();
+        request.approve(user(ADMIN_ID, false), "A B");
+        ReflectionTestUtils.setField(request, "verifiedPayoutName", null);
+        givenRequest(request);
+        givenNoDocuments();
+        when(storageService.store(any(), any())).thenReturn("stored.png");
+
+        verificationService.uploadDocument(
+                USER_ID, REQUEST_ID, DocType.GOVERNMENT_ID, file("id.png", pngBytes()));
+
+        verify(documentRepository).save(any(VerificationDocument.class));
     }
 
     /** Someone else's request answers 404, not 403 — a 403 would confirm it exists. */
@@ -260,12 +306,14 @@ class VerificationServiceTest {
     void approvalPromotesTheUserToAVerifiedCreator() {
         VerificationRequest request = pendingRequest();
         givenRequest(request);
-        givenNoDocuments();
+        givenDocuments(request, DocType.GOVERNMENT_ID, DocType.MEDICAL_BILL);
         when(userService.requireById(ADMIN_ID)).thenReturn(user(ADMIN_ID, false));
 
-        verificationService.approve(ADMIN_ID, REQUEST_ID);
+        verificationService.approve(ADMIN_ID, REQUEST_ID, "A B");
 
         assertThat(request.getStatus()).isEqualTo(VerificationStatus.APPROVED);
+        assertThat(request.getVerifiedPayoutName()).isEqualTo("A B");
+        assertThat(request.getPayoutNameReviewedAt()).isNotNull();
         verify(userService).markVerified(USER_ID);
     }
 
@@ -273,14 +321,177 @@ class VerificationServiceTest {
     void approvalEmailsTheApplicant() {
         VerificationRequest request = pendingRequest();
         givenRequest(request);
+        givenDocuments(request, DocType.GOVERNMENT_ID, DocType.TUITION_LETTER);
         when(userService.requireById(ADMIN_ID)).thenReturn(user(ADMIN_ID, false));
 
-        verificationService.approve(ADMIN_ID, REQUEST_ID);
+        verificationService.approve(ADMIN_ID, REQUEST_ID, "A B");
 
         NotificationEvent.VerificationReviewed event = capturePublished();
         assertThat(event.approved()).isTrue();
         assertThat(event.recipient().userId()).isEqualTo(USER_ID);
         assertThat(event.recipient().email()).isEqualTo("a@b.com");
+    }
+
+    @Test
+    void manualApprovalRequiresOnlyGovernmentId() {
+        VerificationRequest request = pendingRequest();
+        givenRequest(request);
+        givenNoDocuments();
+
+        assertThatThrownBy(() -> verificationService.approve(ADMIN_ID, REQUEST_ID, "A B"))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("government ID");
+        verify(userService, never()).markVerified(any());
+
+        givenDocuments(request, DocType.GOVERNMENT_ID);
+        when(userService.requireById(ADMIN_ID)).thenReturn(user(ADMIN_ID, false));
+        verificationService.approve(ADMIN_ID, REQUEST_ID, "A B");
+        verify(userService).markVerified(USER_ID);
+    }
+
+    @Test
+    void businessManualApprovalRequiresOnlyRegistrationCertificate() {
+        VerificationRequest request = pendingRequest(VerificationType.BUSINESS);
+        givenRequest(request);
+        givenDocuments(request, DocType.EVIDENCE_OTHER);
+
+        assertThatThrownBy(() -> verificationService.approve(ADMIN_ID, REQUEST_ID, "A B"))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("registration certificate");
+
+        givenDocuments(request, DocType.BUSINESS_REG_CERT);
+        when(userService.requireById(ADMIN_ID)).thenReturn(user(ADMIN_ID, false));
+        verificationService.approve(ADMIN_ID, REQUEST_ID, "A B");
+        verify(userService).markVerified(USER_ID);
+    }
+
+    @Test
+    void matchedNinAutomaticallyApprovesWithoutDocuments() {
+        VerificationRequest request = pendingRequest();
+        givenCheckRequest(request);
+        givenNoDocuments();
+        VerifyIdentityRequest check =
+                new VerifyIdentityRequest(
+                        IdentityDocumentType.NIN,
+                        "10000000001",
+                        "John",
+                        "Doe",
+                        LocalDate.of(1990, 1, 1),
+                        null,
+                        null);
+        when(verifyMeClient.checkIndividual(check))
+                .thenReturn(VerifyMeClient.CheckResult.matched("John Doe"));
+
+        var response = verificationService.checkIdentity(USER_ID, REQUEST_ID, check);
+
+        assertThat(response.status()).isEqualTo(VerificationStatus.APPROVED);
+        assertThat(response.providerCheckStatus()).isEqualTo(ProviderCheckStatus.MATCHED);
+        assertThat(response.verifiedPayoutName()).isEqualTo("John Doe");
+        verify(userService).markVerified(USER_ID);
+        assertThat(capturePublished().approved()).isTrue();
+    }
+
+    @Test
+    void mismatchedIdStaysPendingForRetryOrReview() {
+        VerificationRequest request = pendingRequest();
+        givenCheckRequest(request);
+        givenNoDocuments();
+        VerifyIdentityRequest check =
+                new VerifyIdentityRequest(
+                        IdentityDocumentType.DRIVERS_LICENSE,
+                        "ABC123456",
+                        "John",
+                        "Doe",
+                        LocalDate.of(1990, 1, 1),
+                        null,
+                        null);
+        when(verifyMeClient.checkIndividual(check))
+                .thenReturn(VerifyMeClient.CheckResult.noMatch());
+
+        var response = verificationService.checkIdentity(USER_ID, REQUEST_ID, check);
+
+        assertThat(response.status()).isEqualTo(VerificationStatus.PENDING);
+        assertThat(response.providerCheckStatus()).isEqualTo(ProviderCheckStatus.NOT_MATCHED);
+        verify(userService, never()).markVerified(any());
+        verify(events, never()).publishEvent(any());
+    }
+
+    @Test
+    void unavailableProviderLeavesRequestPending() {
+        VerificationRequest request = pendingRequest(VerificationType.NGO);
+        givenCheckRequest(request);
+        givenNoDocuments();
+        when(verifyMeClient.checkCac(
+                        "RC12345", CacRegistrationType.INCORPORATED_TRUSTEE, "Hope Foundation"))
+                .thenReturn(VerifyMeClient.CheckResult.unavailable());
+
+        var response =
+                verificationService.checkIdentity(
+                        USER_ID,
+                        REQUEST_ID,
+                        new VerifyIdentityRequest(
+                                null, null, null, null, null, null, "Hope Foundation"));
+
+        assertThat(response.status()).isEqualTo(VerificationStatus.PENDING);
+        assertThat(response.providerCheckStatus()).isEqualTo(ProviderCheckStatus.UNAVAILABLE);
+        assertThat(response.providerCheckAttempts()).isZero();
+        verify(userService, never()).markVerified(any());
+    }
+
+    @Test
+    void repeatedFailedMatchesStopBeforeAnotherProviderCall() {
+        VerificationRequest request = pendingRequest();
+        givenCheckRequest(request);
+        givenNoDocuments();
+        VerifyIdentityRequest check =
+                new VerifyIdentityRequest(
+                        IdentityDocumentType.NIN,
+                        "10000000001",
+                        "John",
+                        "Doe",
+                        LocalDate.of(1990, 1, 1),
+                        null,
+                        null);
+        when(verifyMeClient.checkIndividual(check))
+                .thenReturn(VerifyMeClient.CheckResult.noMatch());
+
+        for (int attempt = 0; attempt < 5; attempt++) {
+            verificationService.checkIdentity(USER_ID, REQUEST_ID, check);
+        }
+
+        assertThatThrownBy(() -> verificationService.checkIdentity(USER_ID, REQUEST_ID, check))
+                .isInstanceOf(ApiException.class)
+                .extracting(e -> ((ApiException) e).getResponseCode())
+                .isEqualTo(ResponseCode.CONFLICT);
+        assertThat(request.getProviderCheckAttempts()).isEqualTo(5);
+        verify(verifyMeClient, times(5)).checkIndividual(check);
+    }
+
+    @Test
+    void activeCacMatchAutomaticallyApprovesBusiness() {
+        VerificationRequest request = pendingRequest(VerificationType.BUSINESS);
+        givenCheckRequest(request);
+        givenNoDocuments();
+        when(verifyMeClient.checkCac(
+                        "RC12345", CacRegistrationType.LIMITED_COMPANY, "Acme Limited"))
+                .thenReturn(VerifyMeClient.CheckResult.matched("ACME LIMITED"));
+
+        var response =
+                verificationService.checkIdentity(
+                        USER_ID,
+                        REQUEST_ID,
+                        new VerifyIdentityRequest(
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                CacRegistrationType.LIMITED_COMPANY,
+                                "Acme Limited"));
+
+        assertThat(response.status()).isEqualTo(VerificationStatus.APPROVED);
+        assertThat(response.verifiedPayoutName()).isEqualTo("ACME LIMITED");
+        verify(userService).markVerified(USER_ID);
     }
 
     @Test
@@ -296,6 +507,64 @@ class VerificationServiceTest {
         assertThat(event.reason()).isEqualTo("Blurry photo");
     }
 
+    @Test
+    void adminCanBackfillTheVerifiedNameOnAnOlderApproval() {
+        VerificationRequest request = pendingRequest();
+        request.approve(user(ADMIN_ID, false), "Previous Name");
+        givenRequest(request);
+        givenDocuments(request, DocType.GOVERNMENT_ID, DocType.MEDICAL_BILL);
+        when(userService.requireById(ADMIN_ID)).thenReturn(user(ADMIN_ID, false));
+
+        var response =
+                verificationService.correctPayoutName(ADMIN_ID, REQUEST_ID, "  Correct Name  ");
+
+        assertThat(response.verifiedPayoutName()).isEqualTo("Correct Name");
+        verify(userService, never()).markVerified(any());
+    }
+
+    @Test
+    void pendingRequestCannotReceiveAVerifiedPayoutName() {
+        givenRequest(pendingRequest());
+
+        assertThatThrownBy(() -> verificationService.correctPayoutName(ADMIN_ID, REQUEST_ID, "A B"))
+                .isInstanceOf(ApiException.class)
+                .extracting(e -> ((ApiException) e).getResponseCode())
+                .isEqualTo(ResponseCode.CONFLICT);
+    }
+
+    @Test
+    void olderApprovalCannotGainPayoutAccessWithoutTheRequiredEvidence() {
+        VerificationRequest request = pendingRequest();
+        request.approve(user(ADMIN_ID, false), "A B");
+        ReflectionTestUtils.setField(request, "verifiedPayoutName", null);
+        givenRequest(request);
+        givenNoDocuments();
+
+        assertThatThrownBy(() -> verificationService.correctPayoutName(ADMIN_ID, REQUEST_ID, "A B"))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("government ID");
+    }
+
+    @Test
+    void payoutNameComesOnlyFromAnApprovedRequest() {
+        VerificationRequest approved = pendingRequest();
+        approved.approve(user(ADMIN_ID, false), "A B");
+        when(requestRepository.findFirstByUserIdAndStatusOrderByReviewedAtDesc(
+                        USER_ID, VerificationStatus.APPROVED))
+                .thenReturn(Optional.of(approved));
+
+        assertThat(verificationService.verifiedPayoutName(USER_ID)).contains("A B");
+    }
+
+    @Test
+    void blankPayoutNameCannotApproveARequest() {
+        assertThatThrownBy(() -> verificationService.approve(ADMIN_ID, REQUEST_ID, "   "))
+                .isInstanceOf(ApiException.class)
+                .extracting(e -> ((ApiException) e).getResponseCode())
+                .isEqualTo(ResponseCode.VALIDATION_ERROR);
+        verify(userService, never()).markVerified(any());
+    }
+
     private NotificationEvent.VerificationReviewed capturePublished() {
         ArgumentCaptor<Object> captor = ArgumentCaptor.forClass(Object.class);
         verify(events).publishEvent(captor.capture());
@@ -307,9 +576,8 @@ class VerificationServiceTest {
         VerificationRequest request = pendingRequest();
         request.reject(user(ADMIN_ID, false), "Blurry photo");
         givenRequest(request);
-        when(userService.requireById(ADMIN_ID)).thenReturn(user(ADMIN_ID, false));
 
-        assertThatThrownBy(() -> verificationService.approve(ADMIN_ID, REQUEST_ID))
+        assertThatThrownBy(() -> verificationService.approve(ADMIN_ID, REQUEST_ID, "A B"))
                 .isInstanceOf(ApiException.class)
                 .extracting(e -> ((ApiException) e).getResponseCode())
                 .isEqualTo(ResponseCode.CONFLICT);

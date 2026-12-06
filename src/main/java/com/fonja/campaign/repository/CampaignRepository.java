@@ -13,12 +13,7 @@ import org.springframework.data.repository.query.Param;
 
 public interface CampaignRepository extends JpaRepository<Campaign, Long> {
 
-    /**
-     * The filter every public feed query shares: state, optional category, optional free-text
-     * search on title and location. Null means "any" for both optional filters, which is why they
-     * are written as {@code (:x is null or ...)} rather than as separate derived queries per
-     * combination.
-     */
+    /** Shared feed filters; null category or query means any. */
     String PUBLIC_FEED_WHERE =
             " where c.lifecycleState = :state"
                     + " and (:category is null or c.category.slug = :category)"
@@ -36,15 +31,18 @@ public interface CampaignRepository extends JpaRepository<Campaign, Long> {
     Page<Campaign> findByLifecycleStateOrderBySubmittedAtAsc(
             CampaignLifecycleState lifecycleState, Pageable pageable);
 
+    long countByLifecycleState(CampaignLifecycleState lifecycleState);
+
+    long countByCreatorIdAndLifecycleStateNot(Long creatorId, CampaignLifecycleState excludedState);
+
+    long countByCreatorIdAndLifecycleStateNotAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+            Long creatorId, CampaignLifecycleState excludedState, Instant start, Instant end);
+
     /** Batch fed to the expiry sweep — capped so one pass can't pull an unbounded result set. */
     List<Campaign> findTop200ByLifecycleStateAndDeadlineLessThanEqual(
             CampaignLifecycleState lifecycleState, Instant cutoff);
 
-    /**
-     * The public feed, ordered by whatever the {@link Pageable} says. The creator is fetched in the
-     * same query because every card shows their name; without the fetch join a page of twenty
-     * campaigns is twenty-one queries.
-     */
+    /** Fetches creators with feed cards to avoid an N+1 query. */
     @Query(
             value =
                     "select c from Campaign c join fetch c.creator join fetch c.category"
@@ -56,15 +54,7 @@ public interface CampaignRepository extends JpaRepository<Campaign, Long> {
             @Param("q") String q,
             Pageable pageable);
 
-    /**
-     * The public feed, most raised first.
-     *
-     * <p>Separate from {@link #findPublicFeed} because the ordering key is not a column: it is the
-     * sum of the campaign's settled donations, computed here as a correlated subquery so the count
-     * query stays trivial and no {@code group by} has to enumerate the entity. Ties break on
-     * approval date so the order is stable across pages. Callers must pass an unsorted pageable — a
-     * sort on it would be appended after this one and silently ignored.
-     */
+    /** Raised-amount order; callers must pass an unsorted pageable. */
     @Query(
             value =
                     "select c from Campaign c join fetch c.creator join fetch c.category"

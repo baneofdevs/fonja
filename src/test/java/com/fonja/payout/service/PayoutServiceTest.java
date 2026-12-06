@@ -28,6 +28,7 @@ import com.fonja.payout.repository.PayoutRequestRepository;
 import com.fonja.user.entity.AuthProvider;
 import com.fonja.user.entity.User;
 import com.fonja.user.service.UserService;
+import com.fonja.verification.service.VerificationService;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
@@ -46,13 +47,7 @@ import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/**
- * What these tests are really about is money leaving twice, or leaving and not coming back.
- *
- * <p>The balance arithmetic itself lives in {@code LedgerServiceTest}; here the ledger is a mock
- * and what matters is that {@code PayoutService} calls it at the right moments — reserve on
- * request, reverse on failure, and never on a payout that was refused for some other reason.
- */
+/** Tests payout reservation, settlement, failure, and duplicate-dispatch guards. */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class PayoutServiceTest {
@@ -65,6 +60,7 @@ class PayoutServiceTest {
     @Mock private BankAccountRepository bankAccountRepository;
     @Mock private LedgerService ledgerService;
     @Mock private UserService userService;
+    @Mock private VerificationService verificationService;
     @Mock private PayoutGateway payoutGateway;
     @Mock private ApplicationEventPublisher events;
 
@@ -78,13 +74,16 @@ class PayoutServiceTest {
                         bankAccountRepository,
                         ledgerService,
                         userService,
+                        verificationService,
                         payoutGateway,
                         new PayoutConfig(),
                         immediateTransactions(),
                         events);
 
         when(ledgerService.withdrawalFee()).thenReturn(FEE);
-        when(userService.requireById(CREATOR_ID)).thenReturn(verifiedCreator());
+        when(userService.requireByIdForUpdate(CREATOR_ID)).thenReturn(verifiedCreator());
+        when(verificationService.verifiedPayoutName(CREATOR_ID))
+                .thenReturn(Optional.of("ADESANYA OLUWATOBI JOSEPH"));
     }
 
     // --- Bank account ---------------------------------------------------------------
@@ -106,9 +105,7 @@ class PayoutServiceTest {
 
     @Test
     void linkSucceedsUnverifiedWhenTheGatewayCannotAnswer() {
-        // Name enquiry is a fail-fast convenience, not the last line of defence — the transfer is
-        // validated at NIBSS regardless. Blocking every creator because CyberPay is unreachable
-        // would be an outage dressed up as a security control.
+        // Gateway outages leave the linked account unverified.
         when(bankAccountRepository.findByUserId(CREATOR_ID)).thenReturn(Optional.empty());
         when(payoutGateway.lookupAccountName(any(), any())).thenReturn(Optional.empty());
         givenBankAccountSaves();
@@ -117,6 +114,37 @@ class PayoutServiceTest {
 
         assertThat(response.verified()).isFalse();
         assertThat(response.verifiedAt()).isNull();
+    }
+
+    @Test
+    void aBankNameMismatchCannotReplaceTheLinkedAccount() {
+        when(payoutGateway.lookupAccountName("058", "0123456789"))
+                .thenReturn(Optional.of("A DIFFERENT PERSON"));
+
+        assertThatThrownBy(() -> payoutService.linkBankAccount(CREATOR_ID, linkRequest()))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("does not match");
+        verify(bankAccountRepository, never()).save(any());
+    }
+
+    @Test
+    void anOlderApprovalNeedsNameBackfillBeforeBankLinking() {
+        when(verificationService.verifiedPayoutName(CREATOR_ID)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> payoutService.linkBankAccount(CREATOR_ID, linkRequest()))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("admin must record");
+        verify(payoutGateway, never()).lookupAccountName(any(), any());
+    }
+
+    @Test
+    void relinkingIsRefusedWhileAWithdrawalIsOpen() {
+        when(payoutRequestRepository.existsByCreatorIdAndStatusIn(any(), any())).thenReturn(true);
+
+        assertThatThrownBy(() -> payoutService.linkBankAccount(CREATOR_ID, linkRequest()))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("Settle open withdrawals");
+        verify(payoutGateway, never()).lookupAccountName(any(), any());
     }
 
     @Test
@@ -137,7 +165,7 @@ class PayoutServiceTest {
 
     @Test
     void anUnverifiedUserCannotLinkAnAccount() {
-        when(userService.requireById(CREATOR_ID)).thenReturn(unverifiedUser());
+        when(userService.requireByIdForUpdate(CREATOR_ID)).thenReturn(unverifiedUser());
 
         assertThatThrownBy(() -> payoutService.linkBankAccount(CREATOR_ID, linkRequest()))
                 .isInstanceOf(ApiException.class)
@@ -160,9 +188,7 @@ class PayoutServiceTest {
 
     @Test
     void theMaximumWithdrawableIsTheBalanceLessTheFee() {
-        // The whole reason this endpoint exists: a creator with 9,300 available cannot withdraw
-        // 9,300, because the fee comes out of the same balance. A client that offers "withdraw all"
-        // against `available` produces a request that is always refused.
+        // The fee reduces the maximum withdrawal below the available balance.
         givenAvailable("9300.00");
         when(bankAccountRepository.findByUserId(CREATOR_ID))
                 .thenReturn(Optional.of(verifiedAccount()));
@@ -195,6 +221,42 @@ class PayoutServiceTest {
 
         assertThat(quote.bankAccountLinked()).isFalse();
         assertThat(quote.canWithdraw()).isFalse();
+    }
+
+    @Test
+    void unverifiedBankAccountCannotReceiveAWithdrawal() {
+        givenAvailable("9300.00");
+        BankAccount account = verifiedAccount();
+        account.relink("ADESANYA OLUWATOBI JOSEPH", "0123456789", "058", "GTBank");
+        when(bankAccountRepository.findByUserId(CREATOR_ID)).thenReturn(Optional.of(account));
+
+        assertThat(payoutService.quote(CREATOR_ID).canWithdraw()).isFalse();
+        assertThatThrownBy(
+                        () ->
+                                payoutService.requestPayout(
+                                        CREATOR_ID,
+                                        new RequestPayoutRequest(new BigDecimal("5000.00"))))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("Confirm a bank account");
+        verify(ledgerService, never()).recordWithdrawal(any());
+    }
+
+    @Test
+    void correctedVerifiedNameAlsoGatesAnExistingBankLink() {
+        givenAvailable("9300.00");
+        when(verificationService.verifiedPayoutName(CREATOR_ID))
+                .thenReturn(Optional.of("A DIFFERENT PERSON"));
+        when(bankAccountRepository.findByUserId(CREATOR_ID))
+                .thenReturn(Optional.of(verifiedAccount()));
+
+        assertThat(payoutService.quote(CREATOR_ID).canWithdraw()).isFalse();
+        assertThatThrownBy(
+                        () ->
+                                payoutService.requestPayout(
+                                        CREATOR_ID,
+                                        new RequestPayoutRequest(new BigDecimal("5000.00"))))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("Confirm a bank account");
     }
 
     // --- Request --------------------------------------------------------------------
@@ -281,9 +343,7 @@ class PayoutServiceTest {
 
     @Test
     void aPayoutIsNeverSentTwice() {
-        // The attempt is stamped before the gateway is called, so a payout whose reply was lost is
-        // permanently excluded from the automatic path. Re-sending it would pay a creator twice
-        // from a balance that was debited once.
+        // An uncertain dispatch never enters the automatic batch again.
         PayoutRequest payout = requestedPayout();
         givenPayoutById(payout);
         when(payoutGateway.send(any()))

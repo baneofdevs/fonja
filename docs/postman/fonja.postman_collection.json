@@ -36,6 +36,10 @@
   {
    "key": "baseUrl",
    "value": "http://localhost:8080"
+  },
+  {
+   "key": "verifiedPayoutName",
+   "value": "SET_TO_NAME_ON_APPROVED_ID_DOCUMENT"
   }
  ],
  "item": [
@@ -1231,7 +1235,12 @@
      "name": "Approve verification",
      "request": {
       "method": "POST",
-      "header": [],
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
       "url": {
        "raw": "{{baseUrl}}/api/v1/verification/admin/requests/{{verificationId}}/approve",
        "host": [
@@ -1246,6 +1255,10 @@
         "{{verificationId}}",
         "approve"
        ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\"verifiedPayoutName\":\"{{verifiedPayoutName}}\"}"
       },
       "auth": {
        "type": "bearer",
@@ -1275,7 +1288,12 @@
      "name": "Approve verification again → 409",
      "request": {
       "method": "POST",
-      "header": [],
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
       "url": {
        "raw": "{{baseUrl}}/api/v1/verification/admin/requests/{{verificationId}}/approve",
        "host": [
@@ -1290,6 +1308,10 @@
         "{{verificationId}}",
         "approve"
        ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\"verifiedPayoutName\":\"{{verifiedPayoutName}}\"}"
       },
       "auth": {
        "type": "bearer",
