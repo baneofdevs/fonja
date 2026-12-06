@@ -5,6 +5,8 @@ import com.fonja.common.security.JwtService;
 import com.fonja.verification.dto.RejectVerificationRequest;
 import com.fonja.verification.dto.SubmitVerificationRequest;
 import com.fonja.verification.dto.VerificationRequestResponse;
+import com.fonja.verification.dto.VerifiedPayoutNameRequest;
+import com.fonja.verification.dto.VerifyIdentityRequest;
 import com.fonja.verification.entity.DocType;
 import com.fonja.verification.entity.VerificationStatus;
 import com.fonja.verification.service.VerificationService;
@@ -21,10 +23,7 @@ import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-/**
- * Creator-facing endpoints live at the root; admin review lives under {@code /admin}, which {@code
- * SecurityConfig} restricts to {@code ROLE_ADMIN}.
- */
+/** Creator verification endpoints and the protected admin review routes. */
 @RestController
 @RequestMapping("/api/v1/verification")
 public class VerificationController {
@@ -50,6 +49,16 @@ public class VerificationController {
     public CustomResponse<VerificationRequestResponse> myLatest(@AuthenticationPrincipal Jwt jwt) {
         return CustomResponse.success(
                 verificationService.getLatestForUser(JwtService.userIdFrom(jwt)));
+    }
+
+    @PostMapping("/{requestId}/check")
+    public CustomResponse<VerificationRequestResponse> checkIdentity(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long requestId,
+            @RequestBody VerifyIdentityRequest request) {
+        return CustomResponse.success(
+                "Identity check result",
+                verificationService.checkIdentity(JwtService.userIdFrom(jwt), requestId, request));
     }
 
     @PostMapping(value = "/{requestId}/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -81,10 +90,24 @@ public class VerificationController {
 
     @PostMapping("/admin/requests/{requestId}/approve")
     public CustomResponse<VerificationRequestResponse> approve(
-            @AuthenticationPrincipal Jwt jwt, @PathVariable Long requestId) {
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long requestId,
+            @Valid @RequestBody VerifiedPayoutNameRequest request) {
         return CustomResponse.success(
                 "Verification approved",
-                verificationService.approve(JwtService.userIdFrom(jwt), requestId));
+                verificationService.approve(
+                        JwtService.userIdFrom(jwt), requestId, request.verifiedPayoutName()));
+    }
+
+    @PutMapping("/admin/requests/{requestId}/payout-name")
+    public CustomResponse<VerificationRequestResponse> correctPayoutName(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long requestId,
+            @Valid @RequestBody VerifiedPayoutNameRequest request) {
+        return CustomResponse.success(
+                "Verified payout name recorded",
+                verificationService.correctPayoutName(
+                        JwtService.userIdFrom(jwt), requestId, request.verifiedPayoutName()));
     }
 
     @PostMapping("/admin/requests/{requestId}/reject")
@@ -98,10 +121,7 @@ public class VerificationController {
                         JwtService.userIdFrom(jwt), requestId, request.reason()));
     }
 
-    /**
-     * Streams the raw document for review. Served as an attachment with an opaque filename so a KYC
-     * document is never rendered inline in the reviewer's browser.
-     */
+    /** Streams a KYC document as an attachment with an opaque filename. */
     @GetMapping("/admin/documents/{documentId}")
     public ResponseEntity<InputStreamResource> downloadDocument(@PathVariable Long documentId) {
         VerificationService.StoredDocument document = verificationService.download(documentId);

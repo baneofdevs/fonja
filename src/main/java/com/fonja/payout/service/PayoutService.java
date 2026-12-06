@@ -20,6 +20,7 @@ import com.fonja.payout.repository.PayoutRequestRepository;
 import com.fonja.user.entity.Role;
 import com.fonja.user.entity.User;
 import com.fonja.user.service.UserService;
+import com.fonja.verification.service.VerificationService;
 import java.math.BigDecimal;
 import java.security.SecureRandom;
 import java.util.HexFormat;
@@ -35,20 +36,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/**
- * The payout module's entry point: linking an account, reserving a withdrawal, and settling it.
- *
- * <p><strong>The money never moves here.</strong> Every balance change is a {@link LedgerService}
- * call — this class decides <em>whether</em> a withdrawal may happen and records what became of it,
- * and the ledger remains the only writer of entries. The two rules that follow from that are worth
- * stating: the reserve is written when a payout is <em>requested</em>, not when it settles, so a
- * creator cannot queue three withdrawals against one balance; and the reserve is released only by a
- * FAILED payout, through a compensating pair rather than a deletion.
- *
- * <p>No per-withdrawal admin approval — technical spec §4.6. Verification happened once, at creator
- * onboarding, and gating every withdrawal on a second human would make the product unusable without
- * making it safer.
- */
+/** Coordinates payout eligibility and settlement; {@link LedgerService} owns balance changes. */
 @Service
 @EnableConfigurationProperties(PayoutConfig.class)
 public class PayoutService {
@@ -71,6 +59,7 @@ public class PayoutService {
     private final BankAccountRepository bankAccountRepository;
     private final LedgerService ledgerService;
     private final UserService userService;
+    private final VerificationService verificationService;
     private final PayoutGateway payoutGateway;
     private final PayoutConfig config;
     private final TransactionTemplate transactionTemplate;
@@ -81,6 +70,7 @@ public class PayoutService {
             BankAccountRepository bankAccountRepository,
             LedgerService ledgerService,
             UserService userService,
+            VerificationService verificationService,
             PayoutGateway payoutGateway,
             PayoutConfig config,
             TransactionTemplate transactionTemplate,
@@ -89,6 +79,7 @@ public class PayoutService {
         this.bankAccountRepository = bankAccountRepository;
         this.ledgerService = ledgerService;
         this.userService = userService;
+        this.verificationService = verificationService;
         this.payoutGateway = payoutGateway;
         this.config = config;
         this.transactionTemplate = transactionTemplate;
@@ -97,27 +88,21 @@ public class PayoutService {
 
     // --- Bank account ---------------------------------------------------------------
 
-    /**
-     * Links or relinks the account a creator's withdrawals go to.
-     *
-     * <p>The name is taken from the bank, never from the request. When CyberPay's name enquiry
-     * answers, the holder it reports is stored and the account is marked verified; when it does
-     * not, the account links anyway with a placeholder name and no verification stamp.
-     *
-     * <p>Linking soft is deliberate. Name enquiry is a fail-fast convenience, not the last line of
-     * defence — a Nigerian transfer is validated against the account at NIBSS whether or not we
-     * looked it up first, and a mismatched one fails there and reverses. Blocking every creator
-     * from linking an account because a third party is unreachable would be an outage dressed up as
-     * a security control.
-     *
-     * @throws ApiException forbidden if the caller is not a verified creator
-     */
+    /** A bank name mismatch rejects the link; an unavailable lookup leaves it unverified. */
     @Transactional
     public BankAccountResponse linkBankAccount(Long userId, LinkBankAccountRequest request) {
         User creator = requireVerifiedCreator(userId);
+        String verifiedName = requireVerifiedPayoutName(userId);
+        if (payoutRequestRepository.existsByCreatorIdAndStatusIn(userId, OPEN_STATUSES)) {
+            throw ApiException.conflict("Settle open withdrawals before changing the bank account");
+        }
 
         Optional<String> confirmedName =
                 payoutGateway.lookupAccountName(request.bankCode(), request.accountNumber());
+        if (confirmedName.isPresent()
+                && !BankAccountNameMatcher.matches(confirmedName.get(), verifiedName)) {
+            throw ApiException.conflict("Bank account name does not match the verified identity");
+        }
 
         BankAccount account =
                 bankAccountRepository
@@ -125,7 +110,7 @@ public class PayoutService {
                         .map(
                                 existing -> {
                                     existing.relink(
-                                            confirmedName.orElse(creator.getFullName()),
+                                            confirmedName.orElse(verifiedName),
                                             request.accountNumber(),
                                             request.bankCode(),
                                             request.bankName());
@@ -136,7 +121,7 @@ public class PayoutService {
                                         bankAccountRepository.save(
                                                 new BankAccount(
                                                         creator,
-                                                        confirmedName.orElse(creator.getFullName()),
+                                                        confirmedName.orElse(verifiedName),
                                                         request.accountNumber(),
                                                         request.bankCode(),
                                                         request.bankName())));
@@ -160,44 +145,28 @@ public class PayoutService {
 
     // --- Withdrawal -----------------------------------------------------------------
 
-    /**
-     * What the creator could withdraw right now.
-     *
-     * <p>{@code maxWithdrawable} is the figure that matters and the one a client would otherwise
-     * get wrong: the flat fee comes out of the same balance, so a creator with ₦9,300 available can
-     * ask for at most ₦9,100.
-     */
+    /** Available balance minus the withdrawal fee, subject to bank verification. */
     @Transactional(readOnly = true)
     public PayoutQuoteResponse quote(Long userId) {
         BigDecimal available = ledgerService.getEarnings(userId).available();
         BigDecimal fee = ledgerService.withdrawalFee();
         BigDecimal max = available.subtract(fee).max(BigDecimal.ZERO);
-        boolean linked = bankAccountRepository.findByUserId(userId).isPresent();
+        Optional<BankAccount> account = bankAccountRepository.findByUserId(userId);
+        boolean linked = account.isPresent();
+        boolean eligible = account.filter(bank -> isVerifiedBankAccount(userId, bank)).isPresent();
 
-        return new PayoutQuoteResponse(available, fee, max, linked && max.signum() > 0, linked);
+        return new PayoutQuoteResponse(available, fee, max, eligible && max.signum() > 0, linked);
     }
 
-    /**
-     * Reserves a withdrawal against the creator's earnings.
-     *
-     * <p>One transaction on purpose, unlike a donation's initiate: the payout row and the ledger
-     * reserve must both exist or neither must. A row without a reserve is a withdrawal the creator
-     * has not paid for, and a reserve without a row is money missing from a balance with nothing to
-     * explain it. Nothing here calls the gateway, so there is no external call to keep out of the
-     * transaction — dispatch happens afterwards, in {@link #dispatch}.
-     *
-     * <p>The balance check itself lives in {@link LedgerService#recordWithdrawal}, which takes a
-     * row lock on the creator first. That is what serialises two withdrawal requests arriving at
-     * once; checking the balance here as well would just be a check that a concurrent request could
-     * pass.
-     *
-     * @throws ApiException forbidden if the caller is not a verified creator, badRequest if no bank
-     *     account is linked, conflict if the balance will not cover the amount plus the fee
-     */
+    /** Atomically creates the payout and ledger reserve; dispatch happens afterwards. */
     @Transactional
     public PayoutResponse requestPayout(Long userId, RequestPayoutRequest request) {
         User creator = requireVerifiedCreator(userId);
         BankAccount account = requireBankAccount(userId);
+        if (!isVerifiedBankAccount(userId, account)) {
+            throw ApiException.verificationRequired(
+                    "Confirm a bank account matching your verified identity before withdrawing");
+        }
 
         PayoutRequest payout =
                 payoutRequestRepository.save(
@@ -237,19 +206,7 @@ public class PayoutService {
 
     // --- Settlement -----------------------------------------------------------------
 
-    /**
-     * Sends one payout to the gateway.
-     *
-     * <p><strong>Deliberately not one transaction.</strong> The attempt is stamped and committed
-     * before the call, so a payout is sent at most once even if the reply never arrives — see
-     * {@link PayoutRequest#claimForDispatch()}. The outcome is then recorded in a second
-     * transaction. Wrapping both around the HTTP call would mean a commit failure after CyberPay
-     * accepted the instruction leaves money gone with no record of where it went.
-     *
-     * @return true if the gateway accepted the instruction
-     * @throws ApiException gatewayUnavailable if the call could not be completed — the payout stays
-     *     REQUESTED, is never retried automatically, and needs a human to check with CyberPay
-     */
+    /** Commits the attempt before the gateway call so uncertain payouts are not retried. */
     public boolean dispatch(Long payoutId) {
         PayoutInstruction instruction =
                 transactionTemplate.execute(
@@ -290,14 +247,7 @@ public class PayoutService {
                         }));
     }
 
-    /**
-     * Marks a payout paid. Admin-only, and the manual counterpart to a gateway confirmation.
-     *
-     * <p>The reserve simply stands: it was written when the payout was requested and the money has
-     * now genuinely left, so there is nothing to compensate.
-     *
-     * @throws ApiException conflict if the payout has already reached a terminal state
-     */
+    /** Marks a payout paid; its ledger reserve remains consumed. */
     @Transactional
     public PayoutResponse markPaid(Long payoutId) {
         PayoutRequest payout = require(payoutId);
@@ -313,11 +263,7 @@ public class PayoutService {
         return PayoutResponse.from(payout);
     }
 
-    /**
-     * Marks a payout failed and returns the reserved amount and fee to the creator.
-     *
-     * @throws ApiException conflict if the payout has already reached a terminal state
-     */
+    /** Marks a payout failed and releases its ledger reserve. */
     @Transactional
     public PayoutResponse markFailed(Long payoutId, String reason) {
         PayoutRequest payout = require(payoutId);
@@ -338,10 +284,7 @@ public class PayoutService {
 
     // --- Internals ------------------------------------------------------------------
 
-    /**
-     * The single place a payout is failed, so the status change and the ledger reversal can never
-     * happen apart. A FAILED payout whose entries were not reversed is money the creator has lost.
-     */
+    /** Fails a payout and reverses its ledger reserve atomically. */
     private void fail(PayoutRequest payout, String reason) {
         payout.markFailed(reason);
         ledgerService.reverseWithdrawal(payout);
@@ -403,14 +346,31 @@ public class PayoutService {
                                         "Link a bank account before requesting a withdrawal"));
     }
 
-    /**
-     * Withdrawing needs both halves of creator status. {@code verified} is what the verification
-     * module sets and {@link Role#CREATOR} is what it grants, and they are set together — checking
-     * both means a manually edited row cannot produce a creator who can take money out without ever
-     * having been verified.
-     */
+    private String requireVerifiedPayoutName(Long userId) {
+        return verificationService
+                .verifiedPayoutName(userId)
+                .orElseThrow(
+                        () ->
+                                ApiException.verificationRequired(
+                                        "An admin must record your verified account holder name before withdrawals"));
+    }
+
+    private boolean isVerifiedBankAccount(Long userId, BankAccount account) {
+        return account.isVerified()
+                && verificationService
+                        .verifiedPayoutName(userId)
+                        .filter(
+                                name ->
+                                        BankAccountNameMatcher.matches(
+                                                account.getAccountName(), name))
+                        .isPresent();
+    }
+
+    /** Both verified status and creator role are required to withdraw. */
     private User requireVerifiedCreator(Long userId) {
-        User user = userService.requireById(userId);
+        // Linking and reserving both take this lock, so an in-flight request cannot race a relink
+        // between the open-payout check and its own bank-account lookup.
+        User user = userService.requireByIdForUpdate(userId);
         if (!user.isVerified() || !user.hasRole(Role.CREATOR)) {
             throw ApiException.verificationRequired(
                     "Complete creator verification before linking an account or withdrawing");

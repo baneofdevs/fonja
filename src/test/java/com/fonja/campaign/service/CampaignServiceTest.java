@@ -34,6 +34,7 @@ import com.fonja.verification.entity.VerificationStatus;
 import com.fonja.verification.entity.VerificationType;
 import com.fonja.verification.repository.VerificationRequestRepository;
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,11 +50,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.test.util.ReflectionTestUtils;
 
-/**
- * Covers the rules that live only in the service: the Launch gate, which fundraising terms freeze
- * once a campaign leaves DRAFT, ownership scoping, who may read what, the public feed's ordering,
- * and image ordering.
- */
+/** Campaign lifecycle, access, feed, and media ordering tests. */
 @ExtendWith(MockitoExtension.class)
 class CampaignServiceTest {
 
@@ -83,6 +80,32 @@ class CampaignServiceTest {
                         userService,
                         categoryService,
                         events);
+    }
+
+    @Test
+    void dashboardCountsExcludeCancelledCampaignsAndStayScopedToTheCreator() {
+        Instant previousStart = Instant.parse("2026-09-30T23:00:00Z");
+        Instant currentStart = Instant.parse("2026-10-30T23:00:00Z");
+        Instant now = Instant.parse("2026-11-29T00:30:00Z");
+        when(campaignRepository.countByCreatorIdAndLifecycleStateNot(
+                        CREATOR_ID, CampaignLifecycleState.CANCELLED))
+                .thenReturn(7L);
+        when(campaignRepository
+                        .countByCreatorIdAndLifecycleStateNotAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+                                CREATOR_ID, CampaignLifecycleState.CANCELLED, currentStart, now))
+                .thenReturn(2L);
+        when(campaignRepository
+                        .countByCreatorIdAndLifecycleStateNotAndCreatedAtGreaterThanEqualAndCreatedAtLessThan(
+                                CREATOR_ID,
+                                CampaignLifecycleState.CANCELLED,
+                                previousStart,
+                                currentStart))
+                .thenReturn(1L);
+
+        CampaignService.DashboardCounts counts =
+                campaignService.dashboardCounts(CREATOR_ID, currentStart, previousStart, now);
+
+        assertThat(counts).isEqualTo(new CampaignService.DashboardCounts(7, 2, 1));
     }
 
     private User creator(boolean verified) {
@@ -177,10 +200,7 @@ class CampaignServiceTest {
         assertThat(campaign.getLifecycleState()).isEqualTo(CampaignLifecycleState.DRAFT);
     }
 
-    /**
-     * The in-flight gate lets a campaign queue for review, but approval still requires a verified
-     * creator — otherwise an unapproved submission would be enough to go live.
-     */
+    /** Pending identity review permits launch, but not campaign approval. */
     @Test
     void approvingAnUnverifiedCreatorsCampaignAutoRejectsIt() {
         Campaign campaign = campaign(creator(false), CampaignLifecycleState.PENDING_REVIEW);

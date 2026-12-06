@@ -40,11 +40,7 @@ public class User {
     @Column(name = "password_hash", length = 100)
     private String passwordHash;
 
-    /**
-     * Whether the user has proved they own {@link #email}. OAuth providers vouch for it; password
-     * sign-ups prove it with a code. Not to be confused with {@link #verified}, which is creator
-     * identity verification.
-     */
+    /** Email ownership; separate from creator identity verification. */
     @Column(name = "email_verified", nullable = false)
     private boolean emailVerified = false;
 
@@ -94,11 +90,7 @@ public class User {
         // JPA
     }
 
-    /**
-     * Creates a user from an OAuth2 login. Everyone starts as a {@link Role#DONOR}: donating
-     * requires only a registered account, and {@link Role#CREATOR} is granted later by verification
-     * approval (technical spec §5.4). The provider has already checked the email address.
-     */
+    /** OAuth2 users start as donors; creator access requires verification. */
     public User(
             String email,
             String firstName,
@@ -148,11 +140,11 @@ public class User {
         this.roles.add(role);
     }
 
-    /**
-     * Called only by the verification module on admin approval. Verification is one-time and
-     * permanent — an already-verified creator skips the gate on every future campaign Launch
-     * (technical spec §4.2).
-     */
+    public void revokeRole(Role role) {
+        this.roles.remove(role);
+    }
+
+    /** Creator verification is permanent across campaigns. */
     public void markVerified() {
         this.verified = true;
         grantRole(Role.CREATOR);
